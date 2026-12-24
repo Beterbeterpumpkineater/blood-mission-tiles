@@ -1,0 +1,97 @@
+namespace mission_tiles
+
+priv fn example() -> Layout {
+    let l = new_layout()
+    for i in 0..8 {
+        let x = ((i % 2) * 500).to_i64()
+        let y = (((i / 2) % 2) * 450).to_i64()
+        let ok = add(mut l, i, i / 4, Rect { x, y, w: 450, h: 400 })
+        if !ok { end_drag(mut l) }
+    }
+    l
+}
+
+priv fn exercise(mut l: Layout, n: u64) -> u64 {
+    let digest: u64 = 0
+    for i in 0..n {
+        if i % 120 == 0 {
+            let t = l.tiles[l.tiles.len() - 1]
+            let r = t.visual
+            let screen = t.screen
+            let id = t.id
+            if i % 480 == 0 {
+                let _transfer = transfer(mut l, id, 1 - screen)
+            } else {
+                let resize = i % 240 == 0
+                let x = if resize { r.x + r.w - 1 } else { r.x + 5 }
+                let y = if resize { r.y + r.h - 1 } else { r.y + 5 }
+                let change: i64 = if i % 360 == 0 { -85 } else { 85 }
+                let _ok = begin_drag(mut l, screen, x, y)
+                let _moved = drag_to(mut l, screen, x + change, y + change)
+                end_drag(mut l)
+            }
+        }
+        tick(mut l)
+        let r = l.tiles[7].visual
+        digest = digest.wrapping_add((r.x + r.y + r.w + r.h).to_u64()).black_box()
+    }
+    digest
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let l = example()
+    let digest = exercise(mut l, 600000)
+    std.sys.Stdio.write_out("ticks=600000 tiles=${l.tiles.len()} digest=$digest\n")?
+    // Print actual rendered geometry for a deterministic integration fixture.
+    for t in l.tiles {
+        let r = t.visual
+        std.sys.Stdio.write_out("id=${t.id} screen=${t.screen} rect=${r.x},${r.y},${r.w},${r.h}\n")?
+    }
+    0
+}
+
+test "eight-tile animation stress workload deterministic and bounded" {
+    let a = example()
+    let b = example()
+    assert exercise(mut a, 10000) == exercise(mut b, 10000)
+    for i in 0..a.tiles.len() {
+        assert a.tiles[i].visual == b.tiles[i].visual
+        let r = a.tiles[i].visual
+        assert r.x >= 0 && r.y >= 0 && r.w >= MIN_W && r.h >= MIN_H
+        assert r.x + r.w <= EXTENT && r.y + r.h <= EXTENT
+    }
+}
+
+test "steady state ticks allocate nothing" {
+    let l = example()
+    let _ = exercise(mut l, 120)
+    let before = std.perf.heap_allocs()
+    let digest = exercise(mut l, 1200)
+    assert std.perf.heap_allocs() == before
+    assert digest.black_box() > 0
+}
+
+// One deterministic round returns to identical geometry. Each calibrated
+// benchmark iteration has the same digest regardless of Bencher step count.
+pub fn bench_tile_ticks(mut b: std.perf.Bencher) -> u64 {
+    let l = example()
+    let out: u64 = 0
+    while b.step() {
+        let digest: u64 = 0
+        for phase in 0..2 {
+            let tx: i64 = if phase == 0 { 565 } else { 505 }
+            let ty: i64 = if phase == 0 { 515 } else { 455 }
+            let r = l.tiles[7].visual
+            let _ok = begin_drag(mut l, 1, r.x + 5, r.y + 5)
+            let _moved = drag_to(mut l, 1, tx, ty)
+            end_drag(mut l)
+            for _ in 0..30 {
+                tick(mut l)
+                let rr = l.tiles[7].visual
+                digest = digest.wrapping_add((rr.x + rr.y).to_u64()).black_box()
+            }
+        }
+        out = digest.black_box()
+    }
+    out
+}

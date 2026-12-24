@@ -1,0 +1,263 @@
+namespace mission_tiles
+
+// Layout-local coordinates use integer thousandths of each output's usable content area.
+// No display, socket, window, or external process is touched by this package.
+pub const EXTENT: i64 = 1000
+pub const MIN_W: i64 = 180
+pub const MIN_H: i64 = 120
+pub const SCREEN_COUNT: u64 = 2
+pub const MAX_TILES: u64 = 32
+pub const HEADER: i64 = 65
+pub const HANDLE: i64 = 45
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+}
+
+pub struct Tile {
+    pub id: u64
+    pub screen: u64
+    pub target: Rect
+    pub visual: Rect
+}
+
+@derive(Copy)
+priv struct Drag {
+    priv id: u64
+    priv screen: u8
+    priv resize: bool
+    priv anchor_x: i64
+    priv anchor_y: i64
+    priv original: Rect
+}
+
+pub struct Layout {
+    // Ordered backmost to frontmost. Consumers render these without changing ordering.
+    pub tiles: Vec<Tile>
+    priv active: Option<Drag>
+    priv unsettled: bool
+}
+
+pub fn new_layout() -> Layout {
+    Layout { tiles: Vec.with_capacity<Tile>(MAX_TILES), active: .None, unsettled: false }
+}
+
+pub fn clamp_rect(r: Rect) -> Rect {
+    let w = std.num.clamp(r.w, MIN_W, EXTENT)
+    let h = std.num.clamp(r.h, MIN_H, EXTENT)
+    Rect { x: std.num.clamp(r.x, 0, EXTENT - w),
+           y: std.num.clamp(r.y, 0, EXTENT - h), w, h }
+}
+
+priv fn find(layout: Layout, id: u64) -> Option<u64> {
+    for i in 0..layout.tiles.len() {
+        if layout.tiles[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn add(mut layout: Layout, id: u64, screen: u64, rect: Rect) -> bool {
+    if screen >= SCREEN_COUNT || layout.tiles.len() >= MAX_TILES || find(layout, id).is_some() {
+        return false
+    }
+    let r = clamp_rect(rect)
+    layout.tiles.push(Tile { id, screen, target: r, visual: r })
+    true
+}
+
+priv fn contains(r: Rect, x: i64, y: i64) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+pub fn hit(layout: Layout, screen: u64, x: i64, y: i64) -> Option<u64> {
+    if screen >= SCREEN_COUNT || x < 0 || y < 0 || x >= EXTENT || y >= EXTENT { return .None }
+    let i = layout.tiles.len()
+    while i > 0 {
+        i -= 1
+        let t = layout.tiles[i]
+        if t.screen == screen && contains(t.visual, x, y) { return .Some(t.id) }
+    }
+    .None
+}
+
+pub fn begin_drag(mut layout: Layout, screen: u64, x: i64, y: i64) -> bool {
+    if layout.active.is_some() { return false }
+    let .Some(id) = hit(layout, screen, x, y) else { return false }
+    let .Some(index) = find(layout, id) else { return false }
+    let t = layout.tiles[index].clone()
+    let r = t.visual
+    let resize = x >= r.x + r.w - HANDLE && y >= r.y + r.h - HANDLE
+    if !resize && y >= r.y + HEADER { return false }
+    // Raise the selected tile. A stable ID, not its array index, identifies the drag.
+    // Stop any previous animation at the rendered position to avoid jumping on pickup.
+    t.target = r
+    let last = layout.tiles.len() - 1
+    for i in index..last { layout.tiles[i] = layout.tiles[i + 1].clone() }
+    layout.tiles[last] = move t
+    layout.active = .Some(Drag { id, screen: screen.to_u8(), resize, anchor_x: x, anchor_y: y, original: r })
+    true
+}
+
+pub fn drag_to(mut layout: Layout, screen: u64, x: i64, y: i64) -> bool {
+    if screen >= SCREEN_COUNT { return false }
+    let .Some(d) = layout.active else { return false }
+    let .Some(i) = find(layout, d.id) else { return false }
+    // Clamp before any arithmetic. Even arbitrarily large signed pointer input is safe.
+    let px = std.num.clamp(x, 0, EXTENT)
+    let py = std.num.clamp(y, 0, EXTENT)
+    if d.resize {
+        if screen != d.screen.to_u64() { return false }
+        let w = std.num.clamp(d.original.w + px - d.anchor_x, MIN_W, EXTENT - d.original.x)
+        let h = std.num.clamp(d.original.h + py - d.anchor_y, MIN_H, EXTENT - d.original.y)
+        layout.tiles[i].target = Rect { x: d.original.x, y: d.original.y, w, h }
+    } else {
+        layout.tiles[i].target = clamp_rect(Rect { x: d.original.x + px - d.anchor_x,
+                                    y: d.original.y + py - d.anchor_y,
+                                    w: d.original.w, h: d.original.h })
+        // Transfer is an internal workspace ID update; caller owns native output routing.
+        // Snap on crossing so the visual never animates from the other monitor's coords.
+        if layout.tiles[i].screen != screen { layout.tiles[i].visual = layout.tiles[i].target }
+        layout.tiles[i].screen = screen
+    }
+    if layout.tiles[i].visual != layout.tiles[i].target { layout.unsettled = true }
+    true
+}
+
+pub fn end_drag(mut layout: Layout) {
+    layout.active = .None
+}
+
+pub fn transfer(mut layout: Layout, id: u64, screen: u64) -> bool {
+    if screen >= SCREEN_COUNT { return false }
+    let .Some(i) = find(layout, id) else { return false }
+    if layout.active is .Some(d) {
+        if d.id == id { end_drag(mut layout) }
+    }
+    layout.tiles[i].screen = screen
+    layout.tiles[i].visual = layout.tiles[i].target
+    true
+}
+
+priv fn approach(now: i64, want: i64) -> i64 {
+    let d = want - now
+    if d == 0 { return now }
+    if d > 0 { now + std.num.max(1, d / 3) }
+    else { now + std.num.min(-1, d / 3) }
+}
+
+pub fn tick(mut layout: Layout) {
+    if !layout.unsettled { return }
+    let pending = false
+    for i in 0..layout.tiles.len() {
+        let t = layout.tiles[i]
+        if t.visual == t.target { continue }
+        let v = t.visual
+        let r = t.target
+        layout.tiles[i].visual = clamp_rect(Rect {
+            x: approach(v.x, r.x), y: approach(v.y, r.y),
+            w: approach(v.w, r.w), h: approach(v.h, r.h) })
+        if layout.tiles[i].visual != r { pending = true }
+    }
+    layout.unsettled = pending
+}
+
+test "rectangle clamping tolerates extreme input" {
+    let r = clamp_rect(Rect { x: std.i64.MAX, y: std.i64.MIN, w: std.i64.MIN, h: std.i64.MAX })
+    assert r == Rect { x: EXTENT - MIN_W, y: 0, w: MIN_W, h: EXTENT }
+}
+
+test "tile keys are unique and screen identifiers are bounded" {
+    let l = new_layout()
+    let r = Rect { x: 0, y: 0, w: 250, h: 240 }
+    assert add(mut l, 5, 0, r)
+    assert !add(mut l, 5, 1, r)
+    assert !add(mut l, 6, SCREEN_COUNT, r)
+    assert add(mut l, 6, 1, r)
+    assert l.tiles.len() == 2
+    assert hit(l, 0, 1, 1) == .Some(5)
+    assert hit(l, 1, 1, 1) == .Some(6)
+    assert hit(l, 2, 1, 1).is_none()
+    assert hit(l, 0, 250, 1).is_none()
+}
+
+test "hit honors frontmost rendered tile and half-open bounds" {
+    let l = new_layout()
+    assert add(mut l, 4, 0, Rect { x: 20, y: 20, w: 350, h: 350 })
+    assert add(mut l, 6, 0, Rect { x: 120, y: 80, w: 350, h: 350 })
+    assert hit(l, 0, 150, 100) == .Some(6)
+    assert hit(l, 0, 470, 100).is_none()
+    // Select exposed header of background tile; raised id is now frontmost.
+    assert begin_drag(mut l, 0, 40, 30)
+    assert l.tiles[1].id == 4
+    assert hit(l, 0, 150, 100) == .Some(4)
+    assert !begin_drag(mut l, 0, 40, 30)
+    end_drag(mut l)
+}
+
+test "content does not consume drag events" {
+    let l = new_layout()
+    assert add(mut l, 0, 0, Rect { x: 0, y: 0, w: 300, h: 300 })
+    assert !begin_drag(mut l, 0, 120, 120)
+    assert !drag_to(mut l, 0, 200, 200)
+    assert begin_drag(mut l, 0, 5, 5)
+    end_drag(mut l)
+    assert !drag_to(mut l, 0, 200, 200)
+}
+
+test "drag preserves pointer offset and smoothly settles" {
+    let l = new_layout()
+    assert add(mut l, 10, 0, Rect { x: 150, y: 200, w: 250, h: 300 })
+    assert begin_drag(mut l, 0, 160, 220)
+    assert drag_to(mut l, 0, 460, 660)
+    assert l.tiles[0].target == Rect { x: 450, y: 640, w: 250, h: 300 }
+    // Before interpolation, hit belongs to the currently rendered position, not target.
+    assert hit(l, 0, 160, 220) == .Some(10)
+    assert hit(l, 0, 460, 660).is_none()
+    tick(mut l)
+    assert l.tiles[0].visual.x > 150 && l.tiles[0].visual.x < 450
+    end_drag(mut l)
+    for _ in 0..30 { tick(mut l) }
+    assert l.tiles[0].visual == l.tiles[0].target
+    assert hit(l, 0, 460, 660) == .Some(10)
+}
+
+test "resize retains top left and minimum size" {
+    let l = new_layout()
+    assert add(mut l, 10, 0, Rect { x: 200, y: 250, w: 300, h: 300 })
+    assert begin_drag(mut l, 0, 499, 549)
+    assert !drag_to(mut l, 1, 0, 0)
+    assert drag_to(mut l, 0, std.i64.MIN, std.i64.MIN)
+    assert l.tiles[0].target == Rect { x: 200, y: 250, w: MIN_W, h: MIN_H }
+    assert drag_to(mut l, 0, std.i64.MAX, std.i64.MAX)
+    assert l.tiles[0].target == Rect { x: 200, y: 250, w: 800, h: 750 }
+    end_drag(mut l)
+}
+
+test "cross-screen drag preserves identity and clamps safely" {
+    let l = new_layout()
+    assert add(mut l, 100, 0, Rect { x: 100, y: 100, w: 300, h: 200 })
+    assert begin_drag(mut l, 0, 125, 125)
+    assert drag_to(mut l, 1, std.i64.MAX, std.i64.MIN)
+    let t = l.tiles[0]
+    assert t.id == 100 && t.screen == 1
+    assert t.target == Rect { x: 700, y: 0, w: 300, h: 200 }
+    assert t.visual == t.target
+    assert hit(l, 0, 750, 10).is_none()
+    assert hit(l, 1, 750, 10) == .Some(100)
+    assert transfer(mut l, 100, 0)
+    assert !drag_to(mut l, 0, 30, 30)
+    assert !transfer(mut l, 100, 3)
+    assert !transfer(mut l, 200, 1)
+}
+
+test "tile cap allows deterministic rejection" {
+    let l = new_layout()
+    let r = Rect { x: 0, y: 0, w: 200, h: 200 }
+    for i in 0..MAX_TILES { assert add(mut l, i, i % 2, r) }
+    assert !add(mut l, MAX_TILES, 0, r)
+    assert l.tiles.len() == MAX_TILES
+}
